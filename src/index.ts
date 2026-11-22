@@ -674,7 +674,7 @@ const getSystemInfo = (c: any) => {
     ],
     LocalAddress: origin,
     WanAddress: origin,
-    ServerName: "DriveFlin",
+    ServerName: "Yori",
     Version: "12.0.0",
     ProductName: "Jellyfin Server",
     Id: SERVER_ID,
@@ -1365,7 +1365,7 @@ const handleCurrentUser = async (c: any) => {
   if (!auth) return c.json({ error: "Unauthorized" }, 401);
   const user: any = await c.env.DB.prepare("SELECT * FROM Users WHERE Id = ?").bind(auth.userId).first();
   if (!user) return c.json({ error: "Unauthorized" }, 401);
-  return c.json(userDto(user, { ServerName: "DriveFlin" }));
+  return c.json(userDto(user, { ServerName: "Yori" }));
 };
 
 app.get("/Users/Me", handleCurrentUser);
