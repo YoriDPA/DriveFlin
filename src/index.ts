@@ -458,6 +458,10 @@ app.use("*", async (c, next) => {
   }
 
   c.set("auth", session);
+  if (session?.token) {
+    // Atualiza "última vez ativo" do aparelho (no máximo 1x por minuto).
+    try { c.executionCtx.waitUntil(touchSession(c.env.DB, session.token)); } catch (e) {}
+  }
   await next();
 });
 
@@ -951,12 +955,192 @@ app.get("/Items/Counts", async (c) => {
   });
 });
 
-app.get("/Sessions", (c) => c.json([]));
+// ─────────────────────────────────────────────────────────────────────────────
+// Dispositivos e "quem está assistindo agora" (YoriDPA)
+// Usa a tabela Sessions (um login por aparelho) + NowPlaying (o que cada aparelho
+// está tocando). Não há controle remoto: o servidor não mantém conexão com os apps.
+// ─────────────────────────────────────────────────────────────────────────────
+let nowPlayingReady = false;
+async function ensureNowPlaying(db: D1Database) {
+  if (nowPlayingReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS NowPlaying (
+    Token TEXT PRIMARY KEY,
+    UserId TEXT,
+    ItemId TEXT,
+    PositionTicks INTEGER DEFAULT 0,
+    IsPaused INTEGER DEFAULT 0,
+    Updated TEXT DEFAULT (datetime('now'))
+  )`).run();
+  nowPlayingReady = true;
+}
 
-app.get("/Devices", (c) => c.json({ Items: [], TotalRecordCount: 0 }));
-app.get("/Devices/Info", (c) => c.json({}));
-app.get("/Devices/Options", (c) => c.json({}));
-app.delete("/Devices", (c) => c.body(null, 204));
+const lastTouch = new Map<string, number>();
+async function touchSession(db: D1Database, token: string, force = false) {
+  if (!token) return;
+  const now = Date.now();
+  const prev = lastTouch.get(token) || 0;
+  if (!force && now - prev < 60_000) return; // no máximo 1 escrita por minuto por aparelho
+  lastTouch.set(token, now);
+  if (lastTouch.size > 1000) lastTouch.clear();
+  try { await db.prepare("UPDATE Sessions SET LastActivity = datetime('now') WHERE Token = ?").bind(token).run(); } catch (e) {}
+}
+
+async function recordNowPlaying(c: any, body: any, stopped: boolean) {
+  try {
+    const auth = currentAuth(c);
+    if (!auth?.token) return;
+    const db = c.env.DB;
+    await ensureNowPlaying(db);
+    if (stopped) {
+      await db.prepare("DELETE FROM NowPlaying WHERE Token = ?").bind(auth.token).run();
+      await touchSession(db, auth.token, true);
+      return;
+    }
+    const rawItemId = body?.ItemId || body?.itemId || c.req.query("ItemId") || c.req.query("itemId");
+    if (!rawItemId) return;
+    const item: any = await resolveItem(db, rawItemId);
+    const itemId = item ? item.Id : rawItemId;
+    const pos = Number(body?.PositionTicks ?? body?.positionTicks ?? 0) || 0;
+    const paused = body?.IsPaused ? 1 : 0;
+    await db.prepare(
+      "INSERT INTO NowPlaying (Token, UserId, ItemId, PositionTicks, IsPaused, Updated) VALUES (?, ?, ?, ?, ?, datetime('now')) ON CONFLICT(Token) DO UPDATE SET ItemId = excluded.ItemId, PositionTicks = excluded.PositionTicks, IsPaused = excluded.IsPaused, Updated = excluded.Updated"
+    ).bind(auth.token, auth.userId, itemId, pos, paused).run();
+    await touchSession(db, auth.token);
+  } catch (e) {}
+}
+
+const toIso = (sqlDate: string | null | undefined) => (sqlDate ? String(sqlDate).replace(" ", "T") + "Z" : new Date(0).toISOString());
+
+async function nowPlayingItemDto(db: D1Database, itemId: string): Promise<any | null> {
+  const item: any = await db.prepare("SELECT * FROM Items WHERE Id = ?").bind(itemId).first();
+  if (!item) return null;
+  let runTime = 0;
+  try { const info = item.MediaInfo ? JSON.parse(item.MediaInfo) : {}; if (info.format?.duration) runTime = Math.round(parseFloat(info.format.duration) * 10000000); } catch (e) {}
+  const dto: any = {
+    Id: item.Uuid || toValidUuid(item.Id),
+    Name: item.Name,
+    Type: item.Type,
+    MediaType: "Video",
+    ServerId: SERVER_ID,
+    RunTimeTicks: runTime || undefined,
+    ImageTags: { Primary: "poster" },
+  };
+  if (item.Type === "Episode") {
+    dto.IndexNumber = item.IndexNumber;
+    dto.ParentIndexNumber = item.ParentIndexNumber;
+    try {
+      const season: any = await db.prepare("SELECT Id, ParentId, Name FROM Items WHERE Id = ?").bind(item.ParentId).first();
+      const series: any = season ? await db.prepare("SELECT Id, Uuid, Name FROM Items WHERE Id = ?").bind(season.ParentId).first() : null;
+      if (series) { dto.SeriesName = series.Name; dto.SeriesId = series.Uuid || toValidUuid(series.Id); }
+    } catch (e) {}
+  }
+  return dto;
+}
+
+app.get("/Sessions", async (c) => {
+  try {
+    const db = c.env.DB;
+    await ensureNowPlaying(db);
+    const activeSecs = parseInt(c.req.query("activeWithinSeconds") || c.req.query("ActiveWithinSeconds") || "960") || 960;
+    const rows: any[] = (await db.prepare(
+      `SELECT s.Token, s.UserId, s.DeviceId, s.DeviceName, s.Client, s.AppVersion, s.LastActivity, u.Name AS UserName,
+              np.ItemId AS NpItem, np.PositionTicks AS NpPos, np.IsPaused AS NpPaused, np.Updated AS NpUpdated
+       FROM Sessions s JOIN Users u ON u.Id = s.UserId
+       LEFT JOIN NowPlaying np ON np.Token = s.Token
+       WHERE s.LastActivity >= datetime('now', ?) OR np.Updated >= datetime('now', '-120 seconds')
+       ORDER BY s.LastActivity DESC LIMIT 100`
+    ).bind(`-${activeSecs} seconds`).all()).results || [];
+    const out = [];
+    for (const r of rows) {
+      const playing = r.NpItem && r.NpUpdated && (Date.parse(toIso(r.NpUpdated)) > Date.now() - 120_000);
+      const s: any = {
+        PlayState: { PositionTicks: playing ? (r.NpPos || 0) : undefined, CanSeek: true, IsPaused: !!r.NpPaused, IsMuted: false, RepeatMode: "RepeatNone", PlaybackOrder: "Default" },
+        AdditionalUsers: [],
+        Capabilities: { PlayableMediaTypes: ["Audio", "Video"], SupportedCommands: [], SupportsMediaControl: false, SupportsPersistentIdentifier: true },
+        RemoteEndPoint: "",
+        PlayableMediaTypes: ["Audio", "Video"],
+        Id: toValidUuid("session_" + r.Token),
+        UserId: toValidUuid(r.UserId),
+        UserName: r.UserName,
+        Client: r.Client || "Jellyfin",
+        LastActivityDate: toIso(playing ? r.NpUpdated : r.LastActivity),
+        LastPlaybackCheckIn: toIso(r.NpUpdated || r.LastActivity),
+        DeviceName: r.DeviceName || "Dispositivo",
+        DeviceId: r.DeviceId || "",
+        ApplicationVersion: r.AppVersion || "",
+        IsActive: true,
+        SupportsMediaControl: false,
+        SupportsRemoteControl: false,
+        NowPlayingQueue: [],
+        NowPlayingQueueFullItems: [],
+        HasCustomDeviceName: false,
+        ServerId: SERVER_ID,
+        SupportedCommands: [],
+      };
+      if (playing) {
+        const dto = await nowPlayingItemDto(db, r.NpItem);
+        if (dto) s.NowPlayingItem = dto;
+      }
+      out.push(s);
+    }
+    return c.json(out);
+  } catch (e) {
+    return c.json([]);
+  }
+});
+
+async function listDevices(db: D1Database) {
+  const rows: any[] = (await db.prepare(
+    `SELECT s.DeviceId, s.DeviceName, s.Client, s.AppVersion, s.UserId, u.Name AS UserName, MAX(s.LastActivity) AS LastActivity
+     FROM Sessions s JOIN Users u ON u.Id = s.UserId
+     GROUP BY COALESCE(s.DeviceId, s.Token)
+     ORDER BY LastActivity DESC LIMIT 500`
+  ).all()).results || [];
+  return rows.map((r) => ({
+    Id: r.DeviceId || "",
+    Name: r.DeviceName || "Dispositivo",
+    CustomName: null,
+    AccessToken: null,
+    AppName: r.Client || "Jellyfin",
+    AppVersion: r.AppVersion || "",
+    LastUserName: r.UserName,
+    LastUserId: toValidUuid(r.UserId),
+    DateLastActivity: toIso(r.LastActivity),
+    Capabilities: { PlayableMediaTypes: ["Audio", "Video"], SupportedCommands: [], SupportsMediaControl: false, SupportsPersistentIdentifier: true },
+    IconUrl: null,
+  }));
+}
+
+app.get("/Devices", async (c) => {
+  try {
+    const items = await listDevices(c.env.DB);
+    return c.json({ Items: items, TotalRecordCount: items.length, StartIndex: 0 });
+  } catch (e) {
+    return c.json({ Items: [], TotalRecordCount: 0, StartIndex: 0 });
+  }
+});
+app.get("/Devices/Info", async (c) => {
+  try {
+    const id = c.req.query("id") || c.req.query("Id") || "";
+    const d = (await listDevices(c.env.DB)).find((x) => x.Id === id);
+    return d ? c.json(d) : c.json({}, 404);
+  } catch (e) { return c.json({}); }
+});
+app.get("/Devices/Options", (c) => c.json({ DeviceId: c.req.query("id") || "", CustomName: null }));
+app.post("/Devices/Options", (c) => c.body(null, 204));
+app.delete("/Devices", async (c) => {
+  // Remove (desconecta) um aparelho: apaga o login dele. Só administrador; não apaga o próprio aparelho em uso.
+  try {
+    const auth = currentAuth(c);
+    if (!auth?.isAdmin) return c.body(null, 403);
+    const id = c.req.query("id") || c.req.query("Id") || "";
+    if (!id || id === auth.deviceId) return c.body(null, 204);
+    const rows: any[] = (await c.env.DB.prepare("SELECT Token FROM Sessions WHERE DeviceId = ?").bind(id).all()).results || [];
+    for (const r of rows) await deleteSession(c.env.DB, r.Token);
+    try { await c.env.DB.prepare("DELETE FROM NowPlaying WHERE Token NOT IN (SELECT Token FROM Sessions)").run(); } catch (e) {}
+  } catch (e) {}
+  return c.body(null, 204);
+});
 
 app.get("/System/ActivityLog/Entries", (c) =>
   c.json({ Items: [], TotalRecordCount: 0, StartIndex: 0 }),
@@ -1515,6 +1699,7 @@ app.post("/sessions/logout", handleLogout);
 const handlePlayingProgress = async (c: any) => {
   try {
     const body = await c.req.json().catch(() => ({}));
+    await recordNowPlaying(c, body, false);
     const rawItemId = body.ItemId || body.itemId || c.req.query("ItemId") || c.req.query("itemId");
     const positionTicks = body.PositionTicks ?? body.positionTicks ?? parseInt(c.req.query("PositionTicks") || c.req.query("positionTicks") || "0");
     // v2: o progresso é sempre do usuário logado (não do UserId enviado pelo cliente).
@@ -1533,6 +1718,7 @@ const handlePlayingProgress = async (c: any) => {
 const handlePlayingStopped = async (c: any) => {
   try {
     const body = await c.req.json().catch(() => ({}));
+    await recordNowPlaying(c, body, true);
     const rawItemId = body.ItemId || body.itemId || c.req.query("ItemId") || c.req.query("itemId");
     const positionTicks = body.PositionTicks ?? body.positionTicks ?? parseInt(c.req.query("PositionTicks") || c.req.query("positionTicks") || "0");
     // v2: o progresso é sempre do usuário logado (não do UserId enviado pelo cliente).
@@ -1556,10 +1742,26 @@ const handlePlayingStopped = async (c: any) => {
   return new Response(null, { status: 204 });
 };
 
-app.post("/Sessions/Playing", (c) => new Response(null, { status: 204 }));
-app.post("/sessions/playing", (c) => new Response(null, { status: 204 }));
-app.post("/Sessions/Playing/Ping", (c) => new Response(null, { status: 204 }));
-app.post("/sessions/playing/ping", (c) => new Response(null, { status: 204 }));
+const handlePlayingStart = async (c: any) => {
+  const body = await c.req.json().catch(() => ({}));
+  await recordNowPlaying(c, body, false);
+  return new Response(null, { status: 204 });
+};
+const handlePlayingPing = async (c: any) => {
+  try {
+    const auth = currentAuth(c);
+    if (auth?.token) {
+      await ensureNowPlaying(c.env.DB);
+      await c.env.DB.prepare("UPDATE NowPlaying SET Updated = datetime('now') WHERE Token = ?").bind(auth.token).run();
+      await touchSession(c.env.DB, auth.token);
+    }
+  } catch (e) {}
+  return new Response(null, { status: 204 });
+};
+app.post("/Sessions/Playing", handlePlayingStart);
+app.post("/sessions/playing", handlePlayingStart);
+app.post("/Sessions/Playing/Ping", handlePlayingPing);
+app.post("/sessions/playing/ping", handlePlayingPing);
 app.post("/Sessions/Playing/Progress", handlePlayingProgress);
 app.post("/sessions/playing/progress", handlePlayingProgress);
 app.post("/Sessions/Playing/Stopped", handlePlayingStopped);
